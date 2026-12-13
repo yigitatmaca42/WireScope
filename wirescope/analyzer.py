@@ -47,13 +47,19 @@ from wirescope.models import (
     Conversation,
     HostStats,
     PortStats,
+    TlsInfo,
 )
 from wirescope.protocols.arp import parse_arp
+from wirescope.protocols.credentials import CredentialExtractor
 from wirescope.protocols.dns import parse_dns
-from wirescope.protocols.http import parse_http
+from wirescope.protocols.http import looks_like_http, parse_http
 from wirescope.protocols.icmp import ECHO_REPLY, ECHO_REQUEST, parse_icmp
 from wirescope.protocols.tcp import parse_tcp_flags
-from wirescope.protocols.tls import parse_tls_client_hello
+from wirescope.protocols.tls import (
+    looks_like_tls_record,
+    parse_tls_client_hello,
+    parse_tls_server_hello,
+)
 from wirescope.utils.entropy import is_high_entropy
 from wirescope.utils.ports import lookup_service
 
@@ -65,9 +71,14 @@ ProgressCallback = Callable[[int], None]
 class Analyzer:
     """Streams a capture file and builds an AnalysisResult."""
 
-    def __init__(self, path: str | Path, packet_filter: PacketFilter | None = None) -> None:
+    def __init__(self, path: str | Path, packet_filter: PacketFilter | None = None, reveal_credentials: bool = False) -> None:
         self.path = Path(path)
         self.filter = packet_filter or PacketFilter()
+        self.reveal_credentials = reveal_credentials
+        self._credentials = CredentialExtractor(reveal=reveal_credentials)
+        # ClientHellos waiting for their ServerHello, keyed by
+        # (client_ip, client_port, server_ip, server_port).
+        self._tls_pending: dict[tuple[str, int, str, int], TlsInfo] = {}
 
     def _validate_file(self) -> None:
         if not self.path.exists():
@@ -85,6 +96,8 @@ class Analyzer:
     def run(self, progress_callback: ProgressCallback | None = None) -> AnalysisResult:
         self._validate_file()
 
+        self._tls_pending = {}
+        self._credentials = CredentialExtractor(reveal=self.reveal_credentials)
         result = AnalysisResult(
             capture=CaptureInfo(
                 file_name=self.path.name,
@@ -153,8 +166,10 @@ class Analyzer:
             src_ip, dst_ip = pkt[IPv6].src, pkt[IPv6].dst
 
         sport = dport = None
+        tcp_payload = b""
         if has_tcp:
             sport, dport = int(pkt[TCP].sport), int(pkt[TCP].dport)
+            tcp_payload = bytes(pkt[TCP].payload)
         elif has_udp:
             sport, dport = int(pkt[UDP].sport), int(pkt[UDP].dport)
 
@@ -162,9 +177,13 @@ class Analyzer:
         # even before we know whether parsing will succeed.
         if has_udp and (sport == 53 or dport == 53):
             protocols_present.add("dns")
-        if has_tcp and (sport in (80, 8080, 8000) or dport in (80, 8080, 8000)):
+        is_http_payload = has_tcp and (
+            sport in (80, 8080, 8000) or dport in (80, 8080, 8000) or looks_like_http(tcp_payload)
+        )
+        if is_http_payload:
             protocols_present.add("http")
-        if has_tcp and (sport == 443 or dport == 443):
+        is_tls_payload = has_tcp and looks_like_tls_record(tcp_payload)
+        if has_tcp and (sport == 443 or dport == 443 or is_tls_payload):
             protocols_present.add("tls")
 
         if not self.filter.is_empty and not self.filter.matches(
@@ -221,13 +240,17 @@ class Analyzer:
             self._try_parse_dns(pkt, timestamp, src_ip, dst_ip, result)
 
         if has_tcp:
-            payload = bytes(pkt[TCP].payload)
+            payload = tcp_payload
             if payload:
-                if sport in (80, 8080, 8000) or dport in (80, 8080, 8000):
+                if is_http_payload:
                     self._try_parse_http(payload, src_ip, dst_ip, timestamp, result)
-                if sport == 443 or dport == 443:
-                    self._try_parse_tls(payload, src_ip, dst_ip, timestamp, result)
-                elif sport != 22 and dport != 22:
+                if src_ip and dst_ip and sport is not None and dport is not None and not is_tls_payload:
+                    self._collect_credentials(payload, src_ip, sport, dst_ip, dport, timestamp, result)
+                if is_tls_payload:
+                    # TLS is recognised by its record header on any port, not
+                    # just 443 - malware and admin panels often use others.
+                    self._handle_tls(payload, src_ip, sport, dst_ip, dport, timestamp, result)
+                elif sport not in (22, 443) and dport not in (22, 443):
                     # Skip 443 (TLS is expected to be high-entropy) and 22
                     # (SSH is expected to be encrypted) - only flag entropy
                     # on ports where plaintext would normally be assumed.
@@ -242,6 +265,8 @@ class Analyzer:
                 tfs.psh += flags.psh
                 if flags.syn and not flags.ack:
                     tfs.syn_only += 1
+                    if src_ip and dst_ip and dport is not None:
+                        self._record_connection_start(result, src_ip, dst_ip, dport, timestamp)
 
         if has_icmp:
             icmp_event = parse_icmp(pkt)
@@ -320,8 +345,13 @@ class Analyzer:
         length: int,
         timestamp: float,
     ) -> None:
-        # Normalize direction so A->B and B->A packets land in one flow:
-        # the lexicographically smaller (ip, port) pair is always "src".
+        # A->B and B->A packets land in one flow. The dict key is
+        # order-independent (the smaller (ip, port) pair first), so the same
+        # flow always gets the same key. The Conversation's src/dst fields,
+        # though, follow the direction seen first - normally the initiator's.
+        # Using the sorted order there too would flip a scanner and its
+        # targets whenever the scanner's IP sorts after theirs, hiding the
+        # scan from the per-source heuristics.
         forward = (src_ip, sport or 0, dst_ip, dport or 0)
         reverse = (dst_ip, dport or 0, src_ip, sport or 0)
         key = (
@@ -334,18 +364,18 @@ class Analyzer:
             result.limits.conversations_truncated = True
             return
 
-        convo = result.conversations.setdefault(
-            key,
-            Conversation(
-                src_ip=key[0],
-                src_port=key[1],
-                dst_ip=key[2],
-                dst_port=key[3],
+        convo = result.conversations.get(key)
+        if convo is None:
+            convo = Conversation(
+                src_ip=src_ip,
+                src_port=sport,
+                dst_ip=dst_ip,
+                dst_port=dport,
                 protocol=protocol,
                 first_seen=timestamp,
                 last_seen=timestamp,
-            ),
-        )
+            )
+            result.conversations[key] = convo
         convo.packet_count += 1
         convo.byte_count += length
         convo.first_seen = min(convo.first_seen, timestamp)
@@ -362,6 +392,15 @@ class Analyzer:
             result.limits.dns_truncated = True
             return
         result.dns_records.append(record)
+
+    def _collect_credentials(
+        self, payload: bytes, src_ip: str, sport: int, dst_ip: str, dport: int, timestamp: float, result: AnalysisResult
+    ) -> None:
+        for record in self._credentials.extract(payload, src_ip, sport, dst_ip, dport, timestamp):
+            if len(result.credentials) >= result.limits.max_credentials:
+                result.limits.credentials_truncated = True
+                return
+            result.credentials.append(record)
 
     @staticmethod
     def _try_parse_http(payload: bytes, src_ip: str | None, dst_ip: str | None, timestamp: float, result: AnalysisResult) -> None:
@@ -384,13 +423,51 @@ class Analyzer:
             result.high_entropy_hosts.add(src_ip)
 
     @staticmethod
-    def _try_parse_tls(payload: bytes, src_ip: str | None, dst_ip: str | None, timestamp: float, result: AnalysisResult) -> None:
-        if src_ip is None or dst_ip is None:
+    def _record_connection_start(
+        result: AnalysisResult, src_ip: str, dst_ip: str, dport: int, timestamp: float
+    ) -> None:
+        """Remember when a TCP connection to (dst_ip, dport) was attempted.
+        Bounded both in number of series and starts per series."""
+        key = (src_ip, dst_ip, dport)
+        series = result.connection_starts.get(key)
+        if series is None:
+            if len(result.connection_starts) >= result.limits.max_connection_series:
+                result.limits.connection_starts_truncated = True
+                return
+            series = result.connection_starts[key] = []
+        if len(series) >= result.limits.max_starts_per_series:
+            result.limits.connection_starts_truncated = True
+            return
+        series.append(timestamp)
+
+    def _handle_tls(
+        self,
+        payload: bytes,
+        src_ip: str | None,
+        sport: int | None,
+        dst_ip: str | None,
+        dport: int | None,
+        timestamp: float,
+        result: AnalysisResult,
+    ) -> None:
+        if src_ip is None or dst_ip is None or sport is None or dport is None:
             return
         record = parse_tls_client_hello(payload, src_ip, dst_ip, timestamp)
-        if record is None:
+        if record is not None:
+            record.src_port, record.dst_port = sport, dport
+            if len(result.tls_records) >= result.limits.max_tls_records:
+                result.limits.tls_truncated = True
+                return
+            result.tls_records.append(record)
+            if len(self._tls_pending) < result.limits.max_tls_records:
+                self._tls_pending[(src_ip, sport, dst_ip, dport)] = record
             return
-        if len(result.tls_records) >= result.limits.max_tls_records:
-            result.limits.tls_truncated = True
+        server = parse_tls_server_hello(payload)
+        if server is None:
             return
-        result.tls_records.append(record)
+        client = self._tls_pending.pop((dst_ip, dport, src_ip, sport), None)
+        if client is None:
+            return  # ServerHello without a captured ClientHello: nothing to attach to
+        client.negotiated_version = server.negotiated_version
+        client.ja3s = server.ja3s
+        client.ja3s_hash = server.ja3s_hash

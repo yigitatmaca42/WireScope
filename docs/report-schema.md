@@ -7,9 +7,18 @@ for all three export formats.
 
 ## Versioning
 
-Every export includes `"schema_version"` (currently `"0.1.0"`, tracked in
+Every export includes `"schema_version"` (currently `"0.2.0"`, tracked in
 `wirescope.exporters.json_exporter.SCHEMA_VERSION`). This is independent of
-the package version: WireScope 1.0.0 emits schema `0.1.0`. Within a `0.x` schema
+the package version: WireScope 1.0.0 emits schema `0.1.0`, WireScope 1.1.0
+emits `0.2.0`. `0.2.0` only adds fields (`tls[].src_port`,
+`tls[].dst_port`, `tls[].alpn`, `tls[].ja3`, `tls[].ja3_hash`,
+`tls[].negotiated_version`, `tls[].ja3s`, `tls[].ja3s_hash`,
+`findings[].mitre_attack`, the top-level `credentials` and `host_triage`
+arrays, `collection_limits.connection_starts_truncated` and
+`collection_limits.credentials_truncated`); every `0.1.0` field
+keeps its name and type. One documented meaning changed: in
+`conversations[]`, `src`/`dst` are now the direction seen first (see
+below) instead of an address-ordered choice. Within a `0.x` schema
 version, fields may be added but existing fields will not be renamed or
 removed without a version bump. There is no automated migration between
 versions yet - consumers should check `schema_version` and fail closed on
@@ -27,7 +36,9 @@ an unrecognized one rather than guess.
 | `conversations` | array | Normalized 5-tuple flows, sorted by byte count descending. |
 | `dns` | array | DNS queries and responses, as separate entries. |
 | `http` | array | Plaintext HTTP requests and responses, as separate entries. |
-| `tls` | array | TLS ClientHello metadata (SNI, record version only). |
+| `tls` | array | TLS handshake metadata (SNI, ALPN, JA3, JA3S, versions). |
+| `credentials` | array | Cleartext usernames/secrets (masked by default). |
+| `host_triage` | array | Hosts ranked by their findings - where to look first. |
 | `arp` | array | Per-IP ARP activity. |
 | `findings` | array | Heuristic + IOC findings, most severe first. |
 
@@ -69,10 +80,12 @@ not a fact).
 ## `conversations[]`
 
 `src_ip`, `src_port`, `dst_ip`, `dst_port`, `protocol`, `packet_count`,
-`byte_count`, `first_seen`, `last_seen`, `duration_seconds`. The
-`src`/`dst` labeling is a normalized, stable choice (lexicographically
-smaller `(ip, port)` pair) - it does not indicate who initiated the
-conversation. Reverse-direction packets are folded into the same entry.
+`byte_count`, `first_seen`, `last_seen`, `duration_seconds`. `src`/`dst`
+follow the direction of the first packet seen for the flow, which is
+normally the side that opened it (the SYN sender for TCP). If the capture
+starts mid-flow, the first packet may be a reply, so treat it as a strong
+hint rather than proof of who initiated. Reverse-direction packets are
+folded into the same entry.
 
 ## `dns[]`
 
@@ -91,10 +104,23 @@ apply is `null`. Plaintext only; TLS is never decrypted.
 
 ## `tls[]`
 
-`src_ip`, `dst_ip`, `timestamp`, `sni` (`null` if absent/unparseable),
+One entry per ClientHello. `src_ip`, `src_port`, `dst_ip`, `dst_port`
+(the client is `src`), `timestamp`, `sni` (`null` if absent/unparseable),
 `record_version` (record-layer version string - TLS 1.3 still negotiates
 over a record layer claiming 1.2, so this cannot distinguish 1.2 from
-1.3). No certificate data, cipher suite, or JA3/JA4 - see README Roadmap.
+1.3), `alpn` (first ALPN protocol offered, e.g. `"h2"`, or `null`),
+`ja3` (the JA3 string: `version,ciphers,extensions,groups,point_formats`,
+GREASE values removed) and `ja3_hash` (its MD5). `ja3`/`ja3_hash` are
+`null` when the ClientHello was truncated in the capture, because a
+partial fingerprint would be wrong.
+
+When the matching ServerHello (same client and server IP and port) is in
+the capture: `negotiated_version` (e.g. `"TLS 1.3"`, taken from the
+`supported_versions` extension when present, else the ServerHello
+version), `ja3s` (`version,cipher,extensions`) and `ja3s_hash` (its MD5).
+All three are `null` without a ServerHello. TLS is recognised by its
+record header on any TCP port. No certificate data and no JA4 - see
+README Roadmap.
 
 ## `arp[]`
 
@@ -107,5 +133,28 @@ its own), `requests`, `replies`.
 `title`, `severity` (`INFO`/`LOW`/`MEDIUM`/`HIGH`), `description`,
 `evidence` (a short, specific observed fact), `confidence`
 (`low`/`medium`/`high`, free-text, not calibrated against ground truth),
-`host` (nullable), `timestamp` (nullable). Every finding is a hypothesis
-for an analyst to review, not a verdict.
+`host` (nullable), `timestamp` (nullable), `mitre_attack` (list of
+MITRE ATT&CK technique IDs such as `"T1046"` or `"T1071.004"` the finding
+may relate to; empty for findings with no mapping, such as IOC matches).
+Every finding is a hypothesis for an analyst to review, not a verdict.
+
+## `credentials[]`
+
+`protocol` (`HTTP`/`FTP`/`POP3`/`IMAP`/`SMTP`), `kind` (`Basic auth`,
+`form POST`, `USER/PASS`, `anonymous login`, `LOGIN`, `AUTH PLAIN`),
+`src_ip`, `src_port`, `dst_ip`, `dst_port` (the client is `src`),
+`timestamp`, `username` (`null` when the USER command was not captured),
+`secret`, `secret_length` (the real length), `masked` (`true` unless the
+run used `--reveal-credentials`). A masked secret keeps its first and last
+character and stars the rest; secrets of 4 characters or fewer are fully
+starred. A report made with `--reveal-credentials` contains real
+passwords - handle it accordingly.
+
+## `host_triage[]`
+
+`ip`, `score` (sum over the host's findings: HIGH 10, MEDIUM 5, LOW 2,
+INFO 0.5), `finding_count`, `top_severity`, `titles` (distinct finding
+titles, most severe first), `mitre_attack` (distinct technique IDs from
+those findings). Sorted by score, then top severity. Findings with no
+`host` don't count towards any host. A ranking of where to look first,
+not a verdict on any host.

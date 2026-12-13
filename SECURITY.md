@@ -80,3 +80,10 @@ responsible for what you do with the capture and the reports WireScope
 generates from it. Review a capture (and any JSON/CSV/HTML report
 generated from it) before sharing it with anyone, filing it in a ticket,
 or committing it to a repository.
+
+WireScope extracts cleartext usernames and passwords it sees (HTTP Basic
+auth and form logins, FTP, POP3, IMAP, SMTP AUTH PLAIN). By default the
+password is masked in every output - terminal, JSON, CSV and HTML - so a
+report can be shared without spreading it. Only `--reveal-credentials`
+writes secrets in full; treat any report made with it as sensitive, and
+do not commit it or attach it to a public ticket.

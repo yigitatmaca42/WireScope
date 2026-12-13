@@ -25,7 +25,7 @@ from rich.progress import BarColumn, Progress, SpinnerColumn, TextColumn, TimeEl
 
 from wirescope import reporting
 from wirescope.analyzer import Analyzer
-from wirescope.detection.heuristics import run_heuristics
+from wirescope.detection.heuristics import run_heuristics, sort_findings
 from wirescope.detection.ioc import load_iocs, match_iocs
 from wirescope.exceptions import WireScopeError
 from wirescope.exporters import write_csv, write_html, write_json
@@ -54,8 +54,10 @@ def _configure_logging(verbose: int) -> None:
     logging.basicConfig(level=level, format="%(levelname)s: %(message)s")
 
 
-def _analyze_with_progress(pcap: Path, packet_filter: PacketFilter, verbose: int) -> AnalysisResult:
-    analyzer = Analyzer(pcap, packet_filter)
+def _analyze_with_progress(
+    pcap: Path, packet_filter: PacketFilter, verbose: int, reveal_credentials: bool = False
+) -> AnalysisResult:
+    analyzer = Analyzer(pcap, packet_filter, reveal_credentials=reveal_credentials)
     with Progress(
         SpinnerColumn(),
         TextColumn("[progress.description]{task.description}"),
@@ -100,7 +102,9 @@ def _apply_ioc(result: AnalysisResult, ioc_path: Path | None) -> None:
             f"[yellow]Warning:[/yellow] {len(iocs.malformed_lines)} IOC line(s) were neither a "
             f"valid IP nor a plausible domain and were ignored: {examples}{more}"
         )
-    result.findings.extend(match_iocs(result, iocs))
+    # IOC matches are usually the most severe findings, so they are sorted
+    # in with the heuristic findings rather than appended at the bottom.
+    result.findings = sort_findings(result.findings + match_iocs(result, iocs))
 
 
 def _finish(result: AnalysisResult) -> None:
@@ -137,14 +141,24 @@ def main(
     http: Annotated[bool, typer.Option("--http", help="Show plaintext HTTP analysis.")] = False,
     tls: Annotated[bool, typer.Option("--tls", help="Show TLS/SNI analysis.")] = False,
     conversations: Annotated[bool, typer.Option("--conversations", help="Show top conversations/flows.")] = False,
-    findings: Annotated[bool, typer.Option("--findings", help="Show heuristic findings.")] = False,
+    findings: Annotated[bool, typer.Option("--findings", help="Show heuristic findings and the hosts to review first.")] = False,
+    credentials: Annotated[
+        bool, typer.Option("--credentials", help="Show cleartext credentials (HTTP, FTP, POP3, IMAP, SMTP).")
+    ] = False,
+    reveal_credentials: Annotated[
+        bool,
+        typer.Option(
+            "--reveal-credentials",
+            help="Keep passwords in full in the terminal and in every report (masked by default).",
+        ),
+    ] = False,
     ip: Annotated[list[str], typer.Option("--ip", help="Filter: only this/these IP(s) (repeatable).")] = [],  # noqa: B006
     port: Annotated[list[int], typer.Option("--port", help="Filter: only this/these port(s) (repeatable).")] = [],  # noqa: B006
     protocol: Annotated[
         list[str],
         typer.Option("--protocol", help="Filter: only this/these protocol(s) - tcp, udp, dns, http, tls, arp, icmp (repeatable)."),
     ] = [],  # noqa: B006
-    ioc: Annotated[Path | None, typer.Option("--ioc", help="Path to a text file of IOC IPs/domains, one per line.")] = None,
+    ioc: Annotated[Path | None, typer.Option("--ioc", help="Path to a text file of IOC IPs, domains and JA3/JA3S hashes, one per line.")] = None,
     json_out: Annotated[Path | None, typer.Option("--json", help="Write a JSON report to this path.")] = None,
     csv_out: Annotated[Path | None, typer.Option("--csv", help="Write CSV reports into this directory.")] = None,
     html_out: Annotated[Path | None, typer.Option("--html", help="Write a standalone HTML report to this path.")] = None,
@@ -154,12 +168,12 @@ def main(
     _configure_logging(verbose)
     try:
         packet_filter = _build_filter(ip, port, protocol)
-        result = _analyze_with_progress(pcap, packet_filter, verbose)
+        result = _analyze_with_progress(pcap, packet_filter, verbose, reveal_credentials)
         _finish(result)
         _apply_ioc(result, ioc)
 
         if not quiet:
-            any_section = any([summary, dns, http, tls, conversations, findings])
+            any_section = any([summary, dns, http, tls, conversations, findings, credentials])
 
             reporting.render_header(console, result)
 
@@ -181,9 +195,14 @@ def main(
             if conversations:
                 console.print()
                 reporting.render_conversations(console, result)
+            if credentials:
+                console.print()
+                reporting.render_credentials(console, result)
             if findings or not any_section:
                 console.print()
                 reporting.render_findings(console, result)
+                console.print()
+                reporting.render_triage(console, result)
 
         _handle_exports(result, json_out, csv_out, html_out)
     except typer.Exit:

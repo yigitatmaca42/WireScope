@@ -8,6 +8,107 @@ backward-compatible features, MAJOR for breaking CLI or report-schema
 changes. The JSON/report schema carries its own `schema_version`, separate
 from the package version.
 
+## [1.1.0] - 2026-12-13
+
+New, backward-compatible analysis features. The JSON/report
+`schema_version` moves to `0.2.0`, which only adds fields.
+
+### Added
+
+- TLS: **JA3 client fingerprint** (`ja3` string and `ja3_hash` MD5) from the
+  ClientHello, following the original JA3 method (TLS version, cipher
+  suites, extensions, supported groups, EC point formats; GREASE values per
+  RFC 8701 removed). Only emitted when the full ClientHello is present in
+  the payload - a truncated one gets `null` rather than a wrong fingerprint.
+- TLS: first offered **ALPN** protocol (`alpn`, e.g. `h2`).
+- TLS: the **ServerHello** is now parsed and paired with its ClientHello,
+  adding the **negotiated version** (TLS 1.3 read from `supported_versions`)
+  and a **JA3S server fingerprint** (`ja3s`, `ja3s_hash`). TLS records also
+  carry `src_port`/`dst_port`.
+- TLS is recognised by its record header on **any TCP port**, not only 443,
+  so TLS on 8443, 9443 or 53/tcp is parsed too, and TLS payloads are no
+  longer reported as "high-entropy" traffic.
+- JA3/JA3S/ALPN/version shown in the terminal TLS table, the HTML report
+  (hover a hash for the full string) and a new `tls.csv` export.
+- IOC files accept **JA3/JA3S hashes** (a 32-character hex line, optionally
+  prefixed `ja3:` or `ja3s:`), raising "IOC match: known JA3 / JA3S
+  fingerprint observed" findings.
+- Heuristic: **Possible beaconing** - one host opening TCP connections to
+  the same destination and port at a near-constant interval (at least 6
+  connections, mean interval >= 5 s, jitter <= 15%). Sub-second SYN
+  retransmissions are ignored.
+- Heuristic: **Possible DNS tunneling** - 25+ unique subdomains under one
+  parent domain that are long (20+ characters on average) or random-looking
+  (3.5+ bits/char), with the share of TXT/NULL queries and the main
+  querying host in the evidence.
+- Heuristic: **Possible DGA** - 15+ distinct NXDOMAIN names for one host;
+  MEDIUM when the names look random, LOW otherwise.
+- Heuristic: **Web attack pattern in HTTP request** - path traversal, SQL
+  injection, cross-site scripting, command injection / web shell access
+  and Log4Shell-style JNDI lookups in the URL (decoded twice) or the
+  User-Agent, grouped per source, destination and category.
+- Heuristic: **User-Agent** of well-known scanners and attack tools
+  (sqlmap, Nikto, Nmap, gobuster, ffuf, Hydra, ...) at MEDIUM, and of
+  scripted clients (curl, wget, python-requests, Go, PowerShell, ...) at
+  INFO.
+- **Cleartext credential extraction**: HTTP Basic auth and HTML-form POSTs,
+  FTP and POP3 `USER`/`PASS` (paired per connection), IMAP `LOGIN` and
+  `AUTH PLAIN` (SMTP/IMAP/POP3). Shown with `--credentials`, in a new
+  `credentials` JSON array, `credentials.csv` and an HTML section, and
+  raised as "Cleartext credentials observed (<protocol>)" findings (HIGH;
+  LOW when only anonymous FTP logins were seen). Secrets are masked by
+  default (first and last character kept); `--reveal-credentials` keeps
+  them in full.
+- Heuristic: **Executable or script downloaded over HTTP** - a request for
+  a program/script file (`.exe`, `.ps1`, `.sh`, `.hta`, `.jar`, ...) or a
+  response with an executable Content-Type.
+- **MITRE ATT&CK pointers**: every heuristic finding carries the technique
+  IDs it may relate to (`findings[].mitre_attack`), shown under the title
+  in the terminal and as links to attack.mitre.org in the HTML report.
+- **Hosts to review first**: hosts ranked by the severity of their findings,
+  shown after the findings in the terminal, near the top of the HTML report
+  (with a findings-by-severity strip), and as `host_triage` in JSON and
+  `host_triage.csv`.
+- HTTP is recognised by its request/response line on any TCP port, not only
+  80/8080/8000.
+- Analyzer: TCP connection-start times per (source, destination, port),
+  bounded by `CollectionLimits.max_connection_series` /
+  `max_starts_per_series` and flagged with `connection_starts_truncated`.
+- README screenshots of the HTML report and terminal output
+  (`docs/images/`), and bilingual (English/Turkish) release notes in
+  `docs/release-notes-1.1.0.md`.
+- `examples/sample_iocs.txt`, and a sample capture that now also contains
+  a JA3-able ClientHello with its ServerHello, DNS TXT queries with
+  hex-encoded subdomains, a 30-second beacon, DGA-style lookups and
+  sqlmap-style requests, an FTP and an HTTP form login, and a web server
+  fetching a shell script, so every heuristic can be tried out.
+- New tests (173 total), including the JA3 reference example from the JA3
+  project, regression tests for every fix below, and false-positive
+  checks for the web attack patterns.
+
+### Changed
+
+- IOC domain matches are grouped per (querying host, IOC entry) and count
+  only queries, not responses: 300 lookups under one bad domain now give
+  one finding with the number of names and queries, instead of one per
+  name.
+- Findings are sorted by severity after IOC matching too, so HIGH IOC
+  matches come first instead of being appended at the bottom.
+- Conversations: `src`/`dst` now follow the direction seen first (normally
+  the initiator) rather than the address order. The JSON field names are
+  unchanged.
+- TLS extension parsing now stops at an extension that runs past the end
+  of the extensions block instead of reading a partial one.
+
+### Fixed
+
+- A port scan was missed when the scanner's IP address sorted after its
+  target's: conversations were stored with source and destination swapped,
+  so the "many distinct destination ports" heuristic counted the target's
+  ports instead of the scanner's.
+- "Traffic to an uncommon port" no longer reports a client's ephemeral
+  port just because the server's replies were sent to it.
+
 ## [1.0.0] - 2026-10-01
 
 First public, stable release. It contains the initial feature set (see

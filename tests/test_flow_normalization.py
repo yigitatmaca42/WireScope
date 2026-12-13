@@ -98,3 +98,16 @@ def test_conversations_truncate_at_limit_and_flag_it():
     Analyzer._update_conversation(result, "10.0.0.1", 3, "10.0.0.2", 3, "TCP", 10, 1.0)
     assert len(result.conversations) == 2
     assert result.limits.conversations_truncated is True
+
+
+def test_conversation_fields_follow_first_seen_direction():
+    """The stored key is order-independent, but src/dst on the Conversation
+    are whoever spoke first - here the client, whose IP sorts after the
+    server's."""
+    result = _fresh_result()
+    Analyzer._update_conversation(result, "192.168.1.50", 6000, "8.8.8.8", 53, "UDP", 64, 1.0)
+    Analyzer._update_conversation(result, "8.8.8.8", 53, "192.168.1.50", 6000, "UDP", 64, 1.1)
+    assert len(result.conversations) == 1
+    convo = next(iter(result.conversations.values()))
+    assert (convo.src_ip, convo.src_port, convo.dst_ip, convo.dst_port) == ("192.168.1.50", 6000, "8.8.8.8", 53)
+    assert convo.packet_count == 2

@@ -15,6 +15,7 @@ import csv
 from pathlib import Path
 from typing import Any
 
+from wirescope.detection.triage import rank_hosts
 from wirescope.models import AnalysisResult
 
 _FORMULA_TRIGGER_PREFIXES = ("=", "+", "-", "@")
@@ -39,7 +40,7 @@ def _write_rows(path: Path, fieldnames: list[str], rows: list[dict]) -> None:
 
 def write_csv(result: AnalysisResult, output_dir: str | Path) -> list[Path]:
     """Write hosts.csv, ports.csv, conversations.csv, dns.csv, http.csv,
-    findings.csv into output_dir (created if missing). Returns the list of
+    tls.csv, credentials.csv, findings.csv, host_triage.csv into output_dir (created if missing). Returns the list of
     files written."""
     out = Path(output_dir)
     out.mkdir(parents=True, exist_ok=True)
@@ -86,12 +87,41 @@ def write_csv(result: AnalysisResult, output_dir: str | Path) -> list[Path]:
     )
     written.append(http_path)
 
+    tls_path = out / "tls.csv"
+    _write_rows(
+        tls_path,
+        ["src_ip", "src_port", "dst_ip", "dst_port", "timestamp", "sni", "record_version", "alpn",
+         "ja3", "ja3_hash", "negotiated_version", "ja3s", "ja3s_hash"],
+        [t.as_dict() for t in result.tls_records],
+    )
+    written.append(tls_path)
+
+    creds_path = out / "credentials.csv"
+    _write_rows(
+        creds_path,
+        ["protocol", "kind", "src_ip", "src_port", "dst_ip", "dst_port", "timestamp", "username",
+         "secret", "secret_length", "masked"],
+        [c.as_dict() for c in result.credentials],
+    )
+    written.append(creds_path)
+
     findings_path = out / "findings.csv"
     _write_rows(
         findings_path,
-        ["title", "severity", "description", "evidence", "confidence", "host", "timestamp"],
-        [f.as_dict() for f in result.findings],
+        ["title", "severity", "description", "evidence", "confidence", "host", "timestamp", "mitre_attack"],
+        [{**f.as_dict(), "mitre_attack": ";".join(f.mitre_attack)} for f in result.findings],
     )
     written.append(findings_path)
+
+    triage_path = out / "host_triage.csv"
+    _write_rows(
+        triage_path,
+        ["ip", "score", "finding_count", "top_severity", "titles", "mitre_attack"],
+        [
+            {**h.as_dict(), "titles": ";".join(h.titles), "mitre_attack": ";".join(h.mitre_attack)}
+            for h in rank_hosts(result.findings)
+        ],
+    )
+    written.append(triage_path)
 
     return written

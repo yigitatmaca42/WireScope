@@ -27,6 +27,18 @@ _METHODS = (
 )
 
 
+def looks_like_http(payload: bytes) -> bool:
+    """True for a payload that starts like an HTTP/1.x request or response,
+    so HTTP is recognised on any port (8888, 5000, 3000, ...), not only the
+    usual web ports."""
+    if payload.startswith(b"HTTP/1."):
+        return True
+    if not payload.startswith(_METHODS):
+        return False
+    first_line = payload.split(b"\r\n", 1)[0]
+    return b" HTTP/1." in first_line
+
+
 def _split_headers(payload: bytes) -> tuple[str, dict[str, str]] | None:
     """Split raw payload into (start_line, headers). Returns None if this
     doesn't look like a well-formed HTTP header block."""

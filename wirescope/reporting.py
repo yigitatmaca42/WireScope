@@ -5,6 +5,7 @@ from __future__ import annotations
 from rich.console import Console
 from rich.table import Table
 
+from wirescope.detection.triage import rank_hosts
 from wirescope.models import AnalysisResult, Severity
 from wirescope.utils.formatting import human_bytes, human_duration, human_timestamp
 
@@ -154,15 +155,71 @@ def render_http(console: Console, result: AnalysisResult, limit: int = 30) -> No
 
 
 def render_tls(console: Console, result: AnalysisResult, limit: int = 30) -> None:
-    table = Table(title=f"TLS ClientHello / SNI (showing up to {limit} of {len(result.tls_records)})")
+    table = Table(title=f"TLS handshakes / SNI / JA3 / JA3S (showing up to {limit} of {len(result.tls_records)})")
     table.add_column("Time")
     table.add_column("Source")
     table.add_column("Destination")
     table.add_column("SNI")
-    table.add_column("Record Version")
+    table.add_column("ALPN")
+    table.add_column("JA3")
+    table.add_column("JA3S")
+    table.add_column("Version")
     for t in result.tls_records[:limit]:
-        table.add_row(human_timestamp(t.timestamp), t.src_ip, t.dst_ip, t.sni or "-", t.record_version or "-")
+        table.add_row(
+            human_timestamp(t.timestamp),
+            t.src_ip,
+            t.dst_ip,
+            t.sni or "-",
+            t.alpn or "-",
+            t.ja3_hash or "-",
+            t.ja3s_hash or "-",
+            t.negotiated_version or t.record_version or "-",
+        )
     console.print(table)
+
+
+def render_credentials(console: Console, result: AnalysisResult, limit: int = 30) -> None:
+    if not result.credentials:
+        console.print("[dim]No cleartext credentials observed.[/dim]")
+        return
+    masked = any(c.masked for c in result.credentials)
+    table = Table(title=f"Cleartext credentials (showing up to {limit} of {len(result.credentials)})")
+    table.add_column("Time")
+    table.add_column("Protocol")
+    table.add_column("Method")
+    table.add_column("Client -> Server")
+    table.add_column("Username")
+    table.add_column("Secret")
+    for c in result.credentials[:limit]:
+        table.add_row(
+            human_timestamp(c.timestamp),
+            c.protocol,
+            c.kind,
+            f"{c.src_ip} -> {c.dst_ip}:{c.dst_port}",
+            c.username if c.username is not None else "-",
+            c.secret,
+        )
+    console.print(table)
+    if masked:
+        console.print("[dim]Secrets are masked; add --reveal-credentials to show them in full.[/dim]")
+
+
+def render_triage(console: Console, result: AnalysisResult, limit: int = 5) -> None:
+    ranked = rank_hosts(result.findings, limit=limit)
+    if not ranked:
+        return
+    table = Table(title="Hosts to review first")
+    table.add_column("Host")
+    table.add_column("Top")
+    table.add_column("Score", justify="right")
+    table.add_column("Findings", justify="right")
+    table.add_column("Why")
+    for h in ranked:
+        style = _SEVERITY_STYLE[h.top_severity]
+        why = "; ".join(h.titles[:3]) + (f" (+{len(h.titles) - 3} more)" if len(h.titles) > 3 else "")
+        table.add_row(h.ip, f"[{style}]{h.top_severity.value}[/{style}]", f"{h.score:g}", str(h.finding_count), why)
+    console.print(table)
+    console.print("[dim]Ranked by findings per host (HIGH 10, MEDIUM 5, LOW 2, INFO 0.5) - where to look first, not a verdict.[/dim]", highlight=False)
 
 
 def render_findings(console: Console, result: AnalysisResult) -> None:
@@ -176,7 +233,8 @@ def render_findings(console: Console, result: AnalysisResult) -> None:
     table.add_column("Confidence")
     for f in result.findings:
         style = _SEVERITY_STYLE[f.severity]
-        table.add_row(f"[{style}]{f.severity.value}[/{style}]", f.title, f.evidence, f.confidence)
+        title = f.title + (f"\n[dim]ATT&CK {', '.join(f.mitre_attack)}[/dim]" if f.mitre_attack else "")
+        table.add_row(f"[{style}]{f.severity.value}[/{style}]", title, f.evidence, f.confidence)
     console.print(table)
     console.print(
         "[dim]WireScope is a triage aid, not an IDS - findings are hedged hypotheses "

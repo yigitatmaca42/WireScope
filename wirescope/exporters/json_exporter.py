@@ -10,8 +10,10 @@ The schema is intentionally stable and flat-ish:
   "dns": [...],
   "http": [...],
   "tls": [...],
+  "credentials": [...],
   "arp": [...],
-  "findings": [...]
+  "findings": [...],
+  "host_triage": [...]
 }
 """
 
@@ -21,9 +23,10 @@ import json
 from pathlib import Path
 from typing import Any
 
+from wirescope.detection.triage import rank_hosts
 from wirescope.models import AnalysisResult
 
-SCHEMA_VERSION = "0.1.0"
+SCHEMA_VERSION = "0.2.0"
 
 
 def to_json_dict(result: AnalysisResult) -> dict[str, Any]:
@@ -46,8 +49,10 @@ def to_json_dict(result: AnalysisResult) -> dict[str, Any]:
         "dns": [d.as_dict() for d in result.dns_records],
         "http": [h.as_dict() for h in result.http_transactions],
         "tls": [t.as_dict() for t in result.tls_records],
+        "credentials": [c.as_dict() for c in result.credentials],
         "arp": [a.as_dict() for a in result.arp_entries.values()],
         "findings": [f.as_dict() for f in result.findings],
+        "host_triage": [h.as_dict() for h in rank_hosts(result.findings)],
     }
 
 

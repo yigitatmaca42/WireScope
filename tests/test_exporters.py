@@ -42,7 +42,7 @@ def test_write_csv_creates_all_expected_files(sample_pcap_path, tmp_path):
     out_dir = tmp_path / "reports"
     written = write_csv(result, out_dir)
     names = {p.name for p in written}
-    assert names == {"hosts.csv", "ports.csv", "conversations.csv", "dns.csv", "http.csv", "findings.csv"}
+    assert names == {"hosts.csv", "ports.csv", "conversations.csv", "dns.csv", "http.csv", "tls.csv", "credentials.csv", "findings.csv", "host_triage.csv"}
 
     with (out_dir / "dns.csv").open() as fh:
         rows = list(csv.DictReader(fh))

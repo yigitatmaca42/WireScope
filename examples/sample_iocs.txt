@@ -1,0 +1,13 @@
+# Example IOC list for examples/sample_capture.pcap
+# One indicator per line: IPv4/IPv6 address, domain, or JA3/JA3S MD5.
+# Blank lines and lines starting with # are ignored.
+
+# Beacon destination in the sample capture
+203.0.113.66
+
+# Domain matching is suffix-based: this also matches any subdomain
+exfil-demo.invalid
+
+# JA3 client fingerprint of the sample's TLS ClientHello
+# (a "ja3:" / "ja3s:" prefix is optional)
+ja3:2a6c616ea368e4cd68d936eb59e5cde8

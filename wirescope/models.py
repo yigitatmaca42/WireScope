@@ -253,14 +253,34 @@ class TlsInfo:
     timestamp: float
     sni: str | None = None
     record_version: str | None = None
+    # First ALPN protocol offered by the client (e.g. "h2", "http/1.1").
+    alpn: str | None = None
+    # JA3 client fingerprint: the raw JA3 string and its MD5. None when the
+    # ClientHello was truncated, since a partial fingerprint would be wrong.
+    ja3: str | None = None
+    ja3_hash: str | None = None
+    src_port: int | None = None
+    dst_port: int | None = None
+    # Filled in from the matching ServerHello, when one was captured.
+    negotiated_version: str | None = None
+    ja3s: str | None = None
+    ja3s_hash: str | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return {
             "src_ip": self.src_ip,
             "dst_ip": self.dst_ip,
+            "src_port": self.src_port,
+            "dst_port": self.dst_port,
             "timestamp": self.timestamp,
             "sni": self.sni,
             "record_version": self.record_version,
+            "alpn": self.alpn,
+            "ja3": self.ja3,
+            "ja3_hash": self.ja3_hash,
+            "negotiated_version": self.negotiated_version,
+            "ja3s": self.ja3s,
+            "ja3s_hash": self.ja3s_hash,
         }
 
 
@@ -330,6 +350,9 @@ class Finding:
     confidence: str  # "low" | "medium" | "high"
     host: str | None = None
     timestamp: float | None = None
+    # MITRE ATT&CK technique IDs this finding *may* relate to, e.g.
+    # ["T1046"]. A pointer for further reading, not a classification.
+    mitre_attack: list[str] = field(default_factory=list)
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -340,6 +363,41 @@ class Finding:
             "confidence": self.confidence,
             "host": self.host,
             "timestamp": self.timestamp,
+            "mitre_attack": list(self.mitre_attack),
+        }
+
+
+@dataclass
+class CredentialRecord:
+    """A username/secret pair seen in cleartext. ``secret`` is masked unless
+    the analysis was run with reveal enabled; ``secret_length`` is always
+    the real length."""
+
+    protocol: str  # "HTTP", "FTP", "POP3", "IMAP", "SMTP"
+    kind: str  # e.g. "Basic auth", "form POST", "USER/PASS", "LOGIN", "AUTH PLAIN"
+    src_ip: str
+    src_port: int | None
+    dst_ip: str
+    dst_port: int | None
+    timestamp: float
+    username: str | None
+    secret: str
+    secret_length: int
+    masked: bool = True
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "protocol": self.protocol,
+            "kind": self.kind,
+            "src_ip": self.src_ip,
+            "src_port": self.src_port,
+            "dst_ip": self.dst_ip,
+            "dst_port": self.dst_port,
+            "timestamp": self.timestamp,
+            "username": self.username,
+            "secret": self.secret,
+            "secret_length": self.secret_length,
+            "masked": self.masked,
         }
 
 
@@ -357,6 +415,11 @@ class CollectionLimits:
     max_hosts: int = 200_000
     max_ports: int = 100_000
     max_arp_entries: int = 100_000
+    # Connection-start timestamps kept for beaconing detection: how many
+    # (src, dst, dst_port) series, and how many starts per series.
+    max_connection_series: int = 50_000
+    max_starts_per_series: int = 2_000
+    max_credentials: int = 10_000
 
     dns_truncated: bool = False
     http_truncated: bool = False
@@ -365,6 +428,8 @@ class CollectionLimits:
     hosts_truncated: bool = False
     ports_truncated: bool = False
     arp_truncated: bool = False
+    connection_starts_truncated: bool = False
+    credentials_truncated: bool = False
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -375,6 +440,8 @@ class CollectionLimits:
             "hosts_truncated": self.hosts_truncated,
             "ports_truncated": self.ports_truncated,
             "arp_truncated": self.arp_truncated,
+            "connection_starts_truncated": self.connection_starts_truncated,
+            "credentials_truncated": self.credentials_truncated,
         }
 
 
@@ -392,6 +459,7 @@ class AnalysisResult:
     dns_records: list[DnsRecord] = field(default_factory=list)
     http_transactions: list[HttpTransaction] = field(default_factory=list)
     tls_records: list[TlsInfo] = field(default_factory=list)
+    credentials: list[CredentialRecord] = field(default_factory=list)
     arp_entries: dict[str, ArpEntry] = field(default_factory=dict)
     icmp_stats: IcmpStats = field(default_factory=IcmpStats)
     tcp_flag_stats: TcpFlagStats = field(default_factory=TcpFlagStats)
@@ -399,6 +467,9 @@ class AnalysisResult:
     findings: list[Finding] = field(default_factory=list)
     high_entropy_packet_count: int = 0
     high_entropy_hosts: set[str] = field(default_factory=set)
+    # TCP connection attempts (SYN without ACK) per (src_ip, dst_ip, dst_port):
+    # the start times feed the beaconing heuristic.
+    connection_starts: dict[tuple[str, str, int], list[float]] = field(default_factory=dict)
     # Per-second timeline: {int(timestamp): [packet_count, byte_count]}.
     # Bounded by the capture's duration in seconds, not by packet count.
     timeline: dict[int, list[int]] = field(default_factory=dict)

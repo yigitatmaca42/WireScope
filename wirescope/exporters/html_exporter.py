@@ -12,7 +12,10 @@ import html
 from pathlib import Path
 
 from wirescope import __version__
-from wirescope.models import AnalysisResult
+from wirescope.detection.attack import describe as describe_technique
+from wirescope.detection.attack import url as attack_url
+from wirescope.detection.triage import rank_hosts
+from wirescope.models import AnalysisResult, Severity
 from wirescope.utils.formatting import human_bytes, human_duration, human_timestamp
 from wirescope.utils.timeline import bucketize_timeline
 
@@ -56,11 +59,17 @@ tr:hover td { background: var(--bg-elevated); }
 .empty { color: var(--text-muted); font-style: italic; padding: .5rem 0; }
 footer { text-align: center; color: var(--text-muted); font-size: .78rem; padding: 2rem; }
 details > summary { cursor: pointer; }
-.finding { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 1rem; margin-bottom: .75rem; }
+.finding { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 1rem; margin-bottom: .75rem; overflow-wrap: anywhere; }
 .finding .title { font-weight: 600; }
 .finding .evidence { color: var(--text-muted); font-size: .82rem; margin-top: .4rem; }
 .caveat { color: var(--text-muted); font-size: .82rem; margin: .5rem 0 1rem; }
 .table-wrap { overflow-x: auto; }
+.tag { display: inline-block; margin: .35rem .3rem 0 0; padding: .1rem .45rem; border: 1px solid var(--border); border-radius: 6px; font-size: .72rem; color: var(--text-muted); text-decoration: none; }
+a.tag:hover { color: var(--text); border-color: var(--accent); }
+.sev-strip { display: flex; flex-wrap: wrap; gap: .5rem; margin-top: 1rem; }
+.sev-strip a { text-decoration: none; }
+.triage-title { margin: .2rem 0 0; padding-left: 1.1rem; color: var(--text-muted); font-size: .82rem; }
+code.hash { display: inline-block; max-width: 13ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: bottom; cursor: help; }
 @media (max-width: 480px) {
   header { padding: 1.5rem 1rem 1rem; }
   main { padding: 1rem; }
@@ -200,7 +209,16 @@ def render_html(result: AnalysisResult) -> str:
     ]
 
     tls_rows = [
-        [human_timestamp(t.timestamp), _esc(t.src_ip), _esc(t.dst_ip), _esc(t.sni or "-"), _esc(t.record_version or "-")]
+        [
+            human_timestamp(t.timestamp),
+            _esc(t.src_ip),
+            _esc(t.dst_ip),
+            _esc(t.sni or "-"),
+            _esc(t.alpn or "-"),
+            f'<code class="hash" title="{_esc(t.ja3_hash or "")} {_esc(t.ja3 or "")}">{_esc(t.ja3_hash or "-")}</code>',
+            f'<code class="hash" title="{_esc(t.ja3s_hash or "")} {_esc(t.ja3s or "")}">{_esc(t.ja3s_hash or "-")}</code>',
+            _esc(t.negotiated_version or t.record_version or "-"),
+        ]
         for t in result.tls_records[:200]
     ]
 
@@ -216,14 +234,57 @@ def render_html(result: AnalysisResult) -> str:
         for c in result.top_conversations(50)
     ]
 
+    def _attack_tags(ids: list[str]) -> str:
+        return "".join(
+            f'<a class="tag" href="{_esc(attack_url(t))}" title="{_esc(describe_technique(t))}" rel="noopener noreferrer" target="_blank">ATT&amp;CK {_esc(t)}</a>'
+            for t in ids
+        )
+
     findings_html = "".join(
         f"""<div class="finding">
             <div class="title"><span class="badge {f.severity.value}">{f.severity.value}</span> {_esc(f.title)}</div>
             <div>{_esc(f.description)}</div>
             <div class="evidence">Evidence: {_esc(f.evidence)} &middot; Confidence: {_esc(f.confidence)}{f' &middot; Host: {_esc(f.host)}' if f.host else ''}</div>
+            {_attack_tags(f.mitre_attack)}
         </div>"""
         for f in result.findings
     ) or "<p class='empty'>No heuristic findings were raised for this capture.</p>"
+
+    severity_counts = {
+        sev: sum(1 for f in result.findings if f.severity == sev)
+        for sev in (Severity.HIGH, Severity.MEDIUM, Severity.LOW, Severity.INFO)
+    }
+    severity_strip = "".join(
+        f'<a href="#findings"><span class="badge {sev.value}">{count} {sev.value}</span></a>'
+        for sev, count in severity_counts.items()
+        if count
+    )
+
+    triage = rank_hosts(result.findings, limit=10)
+    triage_rows = [
+        [
+            f"<span class='badge {h.top_severity.value}'>{h.top_severity.value}</span>",
+            f"<span class='mono'>{_esc(h.ip)}</span>",
+            f"{h.score:g}",
+            str(h.finding_count),
+            "<ul class='triage-title'>" + "".join(f"<li>{_esc(t)}</li>" for t in h.titles[:5]) + "</ul>"
+            + _attack_tags(h.mitre_attack[:6]),
+        ]
+        for h in triage
+    ]
+
+    cred_rows = [
+        [
+            human_timestamp(c.timestamp),
+            _esc(c.protocol),
+            _esc(c.kind),
+            f"{_esc(c.src_ip)} &rarr; {_esc(c.dst_ip)}:{_esc(c.dst_port)}",
+            _esc(c.username if c.username is not None else "-"),
+            f"<span class='mono'>{_esc(c.secret)}</span>",
+        ]
+        for c in result.credentials[:200]
+    ]
+    any_revealed = any(not c.masked for c in result.credentials)
 
     return f"""<!doctype html>
 <html lang="en">
@@ -244,6 +305,13 @@ def render_html(result: AnalysisResult) -> str:
   <h2>Capture Overview</h2>
   <div class="stat-grid">{stat_cards}</div>
   {f"<p class='caveat'>{result.malformed_packet_count} packet(s) could not be parsed and were skipped rather than aborting the analysis.</p>" if result.malformed_packet_count else ""}
+  {f'<div class="sev-strip">{severity_strip}</div>' if severity_strip else ""}
+</section>
+
+<section>
+  <h2>Hosts to Review First</h2>
+  <p class="caveat">Hosts ranked by the findings attached to them (HIGH 10, MEDIUM 5, LOW 2, INFO 0.5 points). This orders where to look - it does not mean a host is compromised. ATT&amp;CK tags point to techniques the findings <em>may</em> relate to.</p>
+  {_table(["Top", "Host", "Score", "Findings", "Why"], triage_rows, "No host-specific findings.")}
 </section>
 
 <section>
@@ -282,8 +350,14 @@ def render_html(result: AnalysisResult) -> str:
 
 <section>
   <h2>TLS</h2>
-  <p class="caveat">SNI metadata only, extracted from ClientHello. Showing up to 200 of {len(result.tls_records)} handshake(s).</p>
-  {_table(["Time", "Source", "Destination", "SNI", "Record Version"], tls_rows, "No TLS handshakes observed.")}
+  <p class="caveat">Handshake metadata only (SNI, ALPN, JA3 client and JA3S server fingerprints, negotiated version) - nothing is decrypted. Hover a hash to see it in full with its JA3/JA3S string; copying it copies the full hash. Version is the negotiated one when the ServerHello was captured, otherwise the record-layer version. Showing up to 200 of {len(result.tls_records)} handshake(s).</p>
+  {_table(["Time", "Source", "Destination", "SNI", "ALPN", "JA3", "JA3S", "Version"], tls_rows, "No TLS handshakes observed.")}
+</section>
+
+<section>
+  <h2>Cleartext Credentials</h2>
+  <p class="caveat">Usernames and passwords seen unencrypted (HTTP Basic auth and form POSTs, FTP, POP3, IMAP, SMTP AUTH PLAIN). {"Secrets are shown in full because the report was generated with --reveal-credentials - handle this file as sensitive." if any_revealed else "Secrets are masked (first and last character kept); run with --reveal-credentials to keep them in full."} Showing up to 200 of {len(result.credentials)}.</p>
+  {_table(["Time", "Protocol", "Method", "Client → Server", "Username", "Secret"], cred_rows, "No cleartext credentials observed.")}
 </section>
 
 <section>
@@ -292,7 +366,7 @@ def render_html(result: AnalysisResult) -> str:
   {_table(["Source", "Destination", "Protocol", "Packets", "Bytes", "Duration"], convo_rows, "No conversations recorded.")}
 </section>
 
-<section>
+<section id="findings">
   <h2>Findings</h2>
   <p class="caveat">WireScope is a triage aid, not an intrusion detection system. Findings are hedged
   hypotheses for an analyst to review, not confirmed verdicts - false positives are expected.</p>

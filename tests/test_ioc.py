@@ -92,3 +92,50 @@ def test_domain_ioc_matches_are_suffix_based():
     findings = match_iocs(result, iocs)
     assert len(findings) == 1
     assert findings[0].host == "10.0.0.5"
+
+
+def test_ja3_hashes_are_loaded_and_matched(tmp_path):
+    from wirescope.detection.ioc import load_iocs, match_iocs
+    from wirescope.models import AnalysisResult, CaptureInfo, TlsInfo
+
+    ioc_file = tmp_path / "iocs.txt"
+    ioc_file.write_text(
+        "# fingerprints\n"
+        "ADA70206E40642A3E4461F35503241D5\n"
+        "ja3s:0123456789abcdef0123456789abcdef\n"
+        "not-a-hash-zz\n",
+        encoding="utf-8",
+    )
+    iocs = load_iocs(ioc_file)
+    assert iocs.ja3_hashes == {"ada70206e40642a3e4461f35503241d5", "0123456789abcdef0123456789abcdef"}
+    assert not iocs.is_empty
+
+    result = AnalysisResult(capture=CaptureInfo(file_name="x", file_size_bytes=0, capture_start=None, capture_end=None))
+    result.tls_records.append(TlsInfo(src_ip="10.0.0.5", dst_ip="1.2.3.4", timestamp=1.0, sni="bad.example",
+                                      ja3_hash="ada70206e40642a3e4461f35503241d5",
+                                      ja3s_hash="0123456789abcdef0123456789abcdef"))
+    titles = sorted(f.title for f in match_iocs(result, iocs))
+    assert titles == ["IOC match: known JA3 fingerprint observed", "IOC match: known JA3S fingerprint observed"]
+
+
+def test_domain_ioc_matches_are_grouped_per_host_and_entry():
+    from wirescope.detection.ioc import IocSet, match_iocs
+    from wirescope.models import AnalysisResult, CaptureInfo, DnsRecord
+
+    result = AnalysisResult(capture=CaptureInfo(file_name="x", file_size_bytes=0, capture_start=None, capture_end=None))
+    for i in range(50):
+        result.dns_records.append(DnsRecord(query_name=f"chunk{i}.evil.test", query_type="TXT",
+                                            source="10.0.0.5", destination="10.0.0.1", timestamp=float(i)))
+        # responses must not double-count
+        result.dns_records.append(DnsRecord(query_name=f"chunk{i}.evil.test", query_type="TXT",
+                                            source="10.0.0.1", destination="10.0.0.5", timestamp=float(i),
+                                            is_response=True, response_code="NOERROR"))
+    result.dns_records.append(DnsRecord(query_name="evil.test", query_type="A",
+                                        source="10.0.0.9", destination="10.0.0.1", timestamp=99.0))
+    findings = match_iocs(result, IocSet(domains={"evil.test"}))
+    assert len(findings) == 2
+    by_host = {f.host: f for f in findings}
+    assert "50 names under 'evil.test'" in by_host["10.0.0.5"].evidence
+    assert "(50 queries)" in by_host["10.0.0.5"].evidence
+    assert by_host["10.0.0.5"].timestamp == 0.0
+    assert "Domain 'evil.test' queried by 10.0.0.9" in by_host["10.0.0.9"].evidence

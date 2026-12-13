@@ -152,3 +152,90 @@ def test_ports_truncate_at_limit_and_flag_it():
     Analyzer._update_ports(result.ports_dst, 443, "TCP", result.limits)
     assert result.limits.ports_truncated is True
     assert len(result.ports_dst) == 1
+
+
+def test_analyzer_records_connection_starts_and_flags_beaconing(tmp_path):
+    from scapy.layers.inet import IP, TCP
+    from scapy.utils import wrpcap
+
+    packets = []
+    for i in range(10):
+        syn = IP(src="10.0.0.5", dst="203.0.113.10") / TCP(sport=40000 + i, dport=8443, flags="S")
+        syn.time = 1_700_000_000 + 60 * i
+        packets.append(syn)
+    path = tmp_path / "beacon.pcap"
+    wrpcap(str(path), packets)
+
+    result = Analyzer(path).run()
+    starts = result.connection_starts[("10.0.0.5", "203.0.113.10", 8443)]
+    assert len(starts) == 10
+
+    from wirescope.detection.heuristics import run_heuristics
+
+    assert any("beaconing" in f.title for f in run_heuristics(result))
+
+
+def test_connection_starts_are_bounded_and_flagged():
+    from wirescope.models import AnalysisResult, CaptureInfo, CollectionLimits
+
+    result = AnalysisResult(
+        capture=CaptureInfo(file_name="x", file_size_bytes=0, capture_start=None, capture_end=None),
+        limits=CollectionLimits(max_connection_series=1, max_starts_per_series=2),
+    )
+    for t in range(5):
+        Analyzer._record_connection_start(result, "a", "b", 1, float(t))
+    Analyzer._record_connection_start(result, "a", "c", 1, 0.0)
+    assert result.connection_starts == {("a", "b", 1): [0.0, 1.0]}
+    assert result.limits.connection_starts_truncated is True
+
+
+def test_tls_on_a_non_standard_port_is_parsed_and_paired_with_server_hello(tmp_path):
+    from scapy.layers.inet import IP, TCP
+    from scapy.utils import wrpcap
+    from test_protocols_tls import _ext, _hello, _server_hello, _sni_ext
+
+    ch = _hello(0x0303, [4865, 4866], _sni_ext(b"panel.example") + _ext(0x002B, b"\x02\x03\x04"))
+    sh = _server_hello(0x0303, 4865, _ext(0x002B, (0x0304).to_bytes(2, "big")))
+    packets = [
+        IP(src="10.0.0.5", dst="198.51.100.7") / TCP(sport=51111, dport=8443, flags="PA") / ch,
+        IP(src="198.51.100.7", dst="10.0.0.5") / TCP(sport=8443, dport=51111, flags="PA") / sh,
+    ]
+    for i, p in enumerate(packets):
+        p.time = 1_700_000_000 + i
+    path = tmp_path / "tls8443.pcap"
+    wrpcap(str(path), packets)
+
+    result = Analyzer(path).run()
+    assert len(result.tls_records) == 1
+    t = result.tls_records[0]
+    assert (t.sni, t.src_port, t.dst_port) == ("panel.example", 51111, 8443)
+    assert t.negotiated_version == "TLS 1.3"
+    assert t.ja3s == "771,4865,43"
+    # TLS records on 8443 must not be reported as unexplained high entropy
+    assert result.high_entropy_packet_count == 0
+
+
+def test_scanner_with_higher_ip_keeps_source_side(tmp_path):
+    """Regression: the scanner's IP sorts after its targets' IPs. Flows must
+    still be attributed to the scanner, so the port-scan heuristic fires."""
+    from scapy.layers.inet import IP, TCP
+    from scapy.layers.l2 import Ether
+    from scapy.utils import wrpcap
+
+    from wirescope.analyzer import Analyzer
+    from wirescope.detection.heuristics import run_heuristics
+
+    pkts = []
+    for i, port in enumerate(range(1, 41)):
+        syn = Ether() / IP(src="10.99.0.5", dst="10.1.0.1") / TCP(sport=50000, dport=port, flags="S")
+        rst = Ether() / IP(src="10.1.0.1", dst="10.99.0.5") / TCP(sport=port, dport=50000, flags="RA")
+        syn.time = 1000 + i
+        rst.time = 1000 + i + 0.001
+        pkts += [syn, rst]
+    path = tmp_path / "scan.pcap"
+    wrpcap(str(path), pkts)
+    result = Analyzer(path).run()
+    assert all(c.src_ip == "10.99.0.5" for c in result.conversations.values())
+    assert len(result.conversations) == 40  # replies folded into the same flows
+    scan = [f for f in run_heuristics(result) if f.title == "Host contacted many distinct destination ports"]
+    assert scan and scan[0].host == "10.99.0.5"
